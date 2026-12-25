@@ -381,7 +381,952 @@
                             <span class="text-xs text-slate-500 uppercase font-semibold">Booking Reference</span>
                             <h3 id="res-ref" class="text-xl font-bold text-pinkdark"></h3>
                         </div>
-                       
+            <script>
+        /* =========================================================
+           1. GOOGLE SHEETS BACKEND CONFIGURATION (PASTE URL BELOW)
+        ========================================================= */
+        const SCRIPT_URL = "PASTE_YOUR_GOOGLE_WEB_APP_URL_HERE";
+
+        // Generate 15-minute slots: Morning (08:00 - 12:15) & Afternoon (14:00 - 16:15)
+        const MORNING_SLOTS = generateSlots(8, 0, 12, 30);
+        const AFTERNOON_SLOTS = generateSlots(14, 0, 16, 30);
+        const ALL_SLOTS = [...MORNING_SLOTS, ...AFTERNOON_SLOTS];
+
+        function generateSlots(startH, startM, endH, endM) {
+            const slots = [];
+            let mins = startH * 60 + startM;
+            const endMins = endH * 60 + endM;
+            while (mins < endMins) {
+                const h = Math.floor(mins / 60);
+                const m = mins % 60;
+                const hh = String(h).padStart(2, '0');
+                const mm = String(m).padStart(2, '0');
+                slots.push(`${hh}:${mm}`);
+                mins += 15;
+            }
+            return slots;
+        }
+
+        function formatTime12h(time24) {
+            const [hStr, mStr] = time24.split(':');
+            let h = parseInt(hStr, 10);
+            const ampm = h >= 12 ? 'PM' : 'AM';
+            h = h % 12 || 12;
+            return `${h}:${mStr} ${ampm}`;
+        }
+
+        // Default Sarawak & Malaysia Public Holidays (2026)
+        const DEFAULT_HOLIDAYS = [
+            { date: '2026-01-01', reason: "New Year's Day", type: 'holiday' },
+            { date: '2026-02-17', reason: 'Chinese New Year (Day 1)', type: 'holiday' },
+            { date: '2026-02-18', reason: 'Chinese New Year (Day 2)', type: 'holiday' },
+            { date: '2026-03-20', reason: 'Hari Raya Aidilfitri (Day 1)', type: 'holiday' },
+            { date: '2026-03-21', reason: 'Hari Raya Aidilfitri (Day 2)', type: 'holiday' },
+            { date: '2026-04-03', reason: 'Good Friday (Sarawak)', type: 'holiday' },
+            { date: '2026-05-01', reason: 'Labour Day', type: 'holiday' },
+            { date: '2026-05-31', reason: 'Wesak Day', type: 'holiday' },
+            { date: '2026-06-01', reason: 'Gawai Dayak (Sarawak)', type: 'holiday' },
+            { date: '2026-06-02', reason: 'Gawai Dayak Day 2 (Sarawak)', type: 'holiday' },
+            { date: '2026-06-01', reason: "YDPA's Birthday", type: 'holiday' },
+            { date: '2026-07-22', reason: 'Sarawak Independence Day', type: 'holiday' },
+            { date: '2026-08-31', reason: 'Merdeka / National Day', type: 'holiday' },
+            { date: '2026-09-16', reason: 'Malaysia Day', type: 'holiday' },
+            { date: '2026-10-12', reason: "Sarawak Governor's Birthday", type: 'holiday' },
+            { date: '2026-11-08', reason: 'Deepavali', type: 'holiday' },
+            { date: '2026-12-25', reason: 'Christmas Day', type: 'holiday' }
+        ];
+
+        const DEFAULT_DOCTORS = ['Dr. Sarah Lim', 'Dr. Aina Rahman'];
+
+        function getTodayStr() {
+            const d = new Date();
+            return d.toISOString().split('T')[0];
+        }
+
+        function addDaysStr(dateStr, days) {
+            const d = new Date(dateStr + 'T00:00:00');
+            d.setDate(d.getDate() + days);
+            return d.toISOString().split('T')[0];
+        }
+
+        // Live App State (Synced with Google Sheets)
+        let doctors = [...DEFAULT_DOCTORS];
+        let blockedDates = [...DEFAULT_HOLIDAYS];
+        let staffPassword = 'harmoni2026';
+        let appointments = [];
+
+        async function loadFromGoogleSheet() {
+            if (!SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR_GOOGLE")) {
+                showToast('Please paste your Google Web App URL in the HTML code.', 'error');
+                return;
+            }
+            try {
+                const res = await fetch(SCRIPT_URL);
+                const data = await res.json();
+                if (data.status === 'success') {
+                    appointments = (data.appointments || []).map(a => ({
+                        ...a,
+                        phone: String(a.phone || '').replace(/^'/, ''),
+                        gravida: parseInt(a.gravida, 10) || 1,
+                        para: parseInt(a.para, 10) || 0,
+                        abortion: parseInt(a.abortion, 10) || 0
+                    }));
+                    if (data.settings && data.settings.doctors) doctors = JSON.parse(data.settings.doctors);
+                    if (data.settings && data.settings.blockedDates) blockedDates = JSON.parse(data.settings.blockedDates);
+                    if (data.settings && data.settings.staffPassword) staffPassword = JSON.parse(data.settings.staffPassword);
+                }
+            } catch (err) {
+                console.error('Sync load error:', err);
+                showToast('Could not connect to Google Sheet. Check Web App access.', 'error');
+            }
+        }
+
+        async function saveAll() {
+            if (!SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR_GOOGLE")) return;
+            try {
+                await fetch(SCRIPT_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({
+                        action: 'syncAll',
+                        appointments,
+                        doctors,
+                        blockedDates,
+                        staffPassword
+                    })
+                });
+            } catch (err) {
+                console.error('Sync save error:', err);
+                showToast('Failed to save changes to Google Sheet.', 'error');
+            }
+        }
+
+        // UI Selection State
+        let selectedBookSlot = null;
+        let activeRescheduleRef = null;
+        let selectedResSlot = null;
+        let staffAuthed = false;
+        let staffCalYear = new Date().getFullYear();
+        let staffCalMonth = new Date().getMonth();
+        let staffSelectedDay = null;
+        let staffStatusFilter = 'all';
+
+        /* =========================================================
+           2. UTILITIES: MODAL, TOAST, PREGNANCY MATH, WHATSAPP
+        ========================================================= */
+        function showToast(msg, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const colors = type === 'success' ? 'bg-emerald-600 text-white' :
+                           type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-800 text-white';
+            const icon = type === 'success' ? 'fa-circle-check' :
+                         type === 'error' ? 'fa-circle-exclamation' : 'fa-circle-info';
+            const el = document.createElement('div');
+            el.className = `${colors} pointer-events-auto px-4 py-3 rounded-2xl shadow-lg text-sm font-medium flex items-center gap-2.5 transform transition-all duration-300`;
+            el.innerHTML = `<i class="fa-solid ${icon}"></i><span>${msg}</span>`;
+            container.appendChild(el);
+            setTimeout(() => {
+                el.style.opacity = '0';
+                setTimeout(() => el.remove(), 300);
+            }, 3200);
+        }
+
+        function showModal(title, message, onConfirm = null, showCancel = false) {
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            const cancelBtn = document.getElementById('modal-cancel-btn');
+            const confirmBtn = document.getElementById('modal-confirm-btn');
+            const modal = document.getElementById('custom-modal');
+
+            cancelBtn.classList.toggle('hidden', !showCancel);
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+
+            const close = () => {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            };
+            cancelBtn.onclick = close;
+            confirmBtn.onclick = () => {
+                close();
+                if (onConfirm) onConfirm();
+            };
+        }
+
+        function computePregnancyInfo(lmpStr) {
+            if (!lmpStr) return { edd: '—', eddIso: '', gestation: '—' };
+            const lmp = new Date(lmpStr + 'T00:00:00');
+            const edd = new Date(lmp);
+            edd.setDate(edd.getDate() + 280);
+
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+            const diffDays = Math.floor((today - lmp) / (1000 * 60 * 60 * 24));
+            let gestation = '—';
+            if (diffDays >= 0 && diffDays <= 315) {
+                const w = Math.floor(diffDays / 7);
+                const d = diffDays % 7;
+                gestation = `${w} week${w !== 1 ? 's' : ''} ${d} day${d !== 1 ? 's' : ''}`;
+            } else if (diffDays < 0) {
+                gestation = 'Future date';
+            } else {
+                gestation = 'Post-term (>45w)';
+            }
+
+            const eddFormatted = edd.toLocaleDateString('en-MY', { day: '2-digit', month: 'short', year: 'numeric' });
+            return { edd: eddFormatted, eddIso: edd.toISOString().split('T')[0], gestation };
+        }
+
+        function normalizePhoneMY(phone) {
+            let p = String(phone).replace(/[\s\-()]/g, '');
+            if (p.startsWith('+')) p = p.slice(1);
+            if (p.startsWith('0')) p = '60' + p.slice(1);
+            else if (!p.startsWith('60')) p = '60' + p;
+            return p;
+        }
+
+        function buildWhatsAppUrl(appt) {
+            const p = normalizePhoneMY(appt.phone);
+            const preg = computePregnancyInfo(appt.lmp);
+            const dateFormatted = new Date(appt.date + 'T00:00:00').toLocaleDateString('en-MY', { weekday: 'long', day: '2-digit', month: 'short', year: 'numeric' });
+            const msg =
+`Hello ${appt.name},
+
+This is a friendly reminder for your Antenatal Clinic appointment at *Klinik Harmoni Miri*:
+
+📋 Ref ID: *${appt.ref}*
+📅 Date: *${dateFormatted}*
+⏰ Time: *${formatTime12h(appt.slot)}* (15-min slot)
+👩‍⚕️ Doctor: *${appt.doctor}*
+🤰 Gestation: *${preg.gestation}* (EDD: ${preg.edd})
+
+Please arrive 10 minutes early and bring your antenatal pink book (Buku Pink).
+To reschedule, please visit our online portal with your Ref ID & phone number.
+
+Thank you!
+*Klinik Harmoni Miri* — _Your health our priority_`;
+            return `https://wa.me{p}?text=${encodeURIComponent(msg)}`;
+        }
+
+        function getBlockedInfo(dateStr) {
+            return blockedDates.find(b => b.date === dateStr) || null;
+        }
+
+        function isSlotBooked(dateStr, slot, doctor, excludeRef = null) {
+            return appointments.some(a =>
+                a.date === dateStr &&
+                a.slot === slot &&
+                a.doctor === doctor &&
+                a.status !== 'Cancelled' &&
+                a.ref !== excludeRef
+            );
+        }
+
+        /* =========================================================
+           3. INITIALIZATION & NAVIGATION
+        ========================================================= */
+        function injectLogos() {
+            const tpl = document.getElementById('clinic-logo-template');
+            document.querySelectorAll('.logo-slot').forEach(slot => {
+                slot.innerHTML = '';
+                slot.appendChild(tpl.content.cloneNode(true));
+            });
+        }
+
+        function populateDoctorSelects() {
+            const ids = ['book-doctor', 'res-new-doctor'];
+            ids.forEach(id => {
+                const sel = document.getElementById(id);
+                if (!sel) return;
+                const current = sel.value;
+                sel.innerHTML = doctors.map(d => `<option value="${d}">${d}</option>`).join('');
+                if (doctors.includes(current)) sel.value = current;
+            });
+        }
+
+        async function switchTab(tabName) {
+            document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+            document.getElementById(`panel-${tabName}`).classList.remove('hidden');
+
+            document.querySelectorAll('.tab-btn').forEach(btn => {
+                btn.className = 'tab-btn flex items-center justify-center gap-2 px-4 py-3 rounded-2xl font-semibold text-sm bg-pinkbg text-slate-700 hover:bg-pinksoft border border-pinkborder/60';
+            });
+            document.getElementById(`tab-${tabName}`).className =
+                'tab-btn flex items-center justify-center gap-2 px-4 py-3 rounded-2xl font-semibold text-sm bg-pinkaccent text-white shadow-md shadow-pinkaccent/25';
+
+            if (tabName === 'book') {
+                await loadFromGoogleSheet();
+                renderBookingSlots();
+            }
+            if (tabName === 'reschedule') {
+                await loadFromGoogleSheet();
+            }
+            if (tabName === 'qr') renderQRCode();
+            if (tabName === 'staff' && staffAuthed) {
+                await loadFromGoogleSheet();
+                renderStaffDashboard();
+            }
+        }
+
+        /* =========================================================
+           4. PATIENT BOOKING FLOW
+        ========================================================= */
+        function handleDateChange(prefix) {
+            const dateVal = document.getElementById(prefix === 'book' ? 'book-date' : 'res-new-date').value;
+            const statusEl = document.getElementById(prefix === 'book' ? 'book-date-status' : 'res-date-status');
+            if (!dateVal) return;
+
+            const d = new Date(dateVal + 'T00:00:00');
+            const blocked = getBlockedInfo(dateVal);
+
+            if (d.getDay() === 0) {
+                statusEl.innerHTML = `<span class="text-red-600 font-semibold"><i class="fa-solid fa-ban mr-1"></i>Clinic is closed on Sundays. Please pick another date.</span>`;
+            } else if (blocked) {
+                statusEl.innerHTML = `<span class="text-red-600 font-semibold"><i class="fa-solid fa-calendar-xmark mr-1"></i>Blocked: ${blocked.reason}</span>`;
+            } else {
+                statusEl.innerHTML = `<span class="text-emerald-600 font-medium"><i class="fa-solid fa-circle-check mr-1"></i>Date available for antenatal appointments.</span>`;
+            }
+
+            if (prefix === 'book') {
+                selectedBookSlot = null;
+                document.getElementById('book-selected-slot-label').textContent = 'None';
+                renderBookingSlots();
+            } else {
+                selectedResSlot = null;
+                renderRescheduleSlots();
+            }
+        }
+
+        function renderSlotButtons(containerId, dateStr, doctor, activeSlot, onSelectFnName, excludeRef = null) {
+            const container = document.getElementById(containerId);
+            if (!dateStr) {
+                container.innerHTML = '<p class="text-xs text-slate-400">Please select a date first.</p>';
+                return;
+            }
+            const d = new Date(dateStr + 'T00:00:00');
+            const blocked = getBlockedInfo(dateStr);
+            if (d.getDay() === 0 || blocked) {
+                container.innerHTML = `
+                    <div class="bg-red-50 border border-red-200 rounded-2xl p-4 text-center text-red-700 text-xs font-medium">
+                        <i class="fa-solid fa-ban text-lg mb-1 block"></i>
+                        No slots available (${d.getDay() === 0 ? 'Sunday - Closed' : blocked.reason}).
+                    </div>`;
+                return;
+            }
+
+            const renderGroup = (title, icon, slots) => `
+                <div>
+                    <p class="text-xs font-bold text-slate-600 mb-2 flex items-center gap-1.5">
+                        <i class="fa-solid ${icon} text-pinkaccent"></i> ${title}
+                    </p>
+                    <div class="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                        ${slots.map(s => {
+                            const booked = isSlotBooked(dateStr, s, doctor, excludeRef);
+                            const isSelected = activeSlot === s;
+                            let cls = 'slot-btn py-2 px-1 rounded-xl text-xs font-semibold border ';
+                            if (booked) {
+                                cls += 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through';
+                            } else if (isSelected) {
+                                cls += 'bg-pinkaccent text-white border-pinkaccent shadow-sm';
+                            } else {
+                                cls += 'bg-pinkbg text-slate-700 border-pinkborder hover:bg-pinksoft';
+                            }
+                            return `<button type="button" ${booked ? 'disabled' : `onclick="${onSelectFnName}('${s}')"`} class="${cls}">${formatTime12h(s)}</button>`;
+                        }).join('')}
+                    </div>
+                </div>`;
+
+            container.innerHTML =
+                renderGroup('Morning Session (8:00 AM – 12:30 PM)', 'fa-sun', MORNING_SLOTS) +
+                '<div class="h-3"></div>' +
+                renderGroup('Afternoon Session (2:00 PM – 4:30 PM)', 'fa-cloud-sun', AFTERNOON_SLOTS);
+        }
+
+        function renderBookingSlots() {
+            const dateStr = document.getElementById('book-date').value;
+            const doctor = document.getElementById('book-doctor').value;
+            renderSlotButtons('book-slots-container', dateStr, doctor, selectedBookSlot, 'selectBookSlot');
+        }
+
+        function selectBookSlot(slot) {
+            selectedBookSlot = slot;
+            document.getElementById('book-selected-slot-label').textContent = formatTime12h(slot);
+            renderBookingSlots();
+        }
+
+        function calculatePregnancy(prefix) {
+            const lmp = document.getElementById(`${prefix}-lmp`).value;
+            const res = computePregnancyInfo(lmp);
+            document.getElementById(`${prefix}-edd-display`).textContent = res.edd;
+            document.getElementById(`${prefix}-gest-display`).textContent = res.gestation;
+        }
+
+        function generateRefId() {
+            const num = Math.floor(1000 + Math.random() * 9000);
+            const ref = `KHM-${num}`;
+            return appointments.some(a => a.ref === ref) ? generateRefId() : ref;
+        }
+
+        async function submitBooking(e) {
+            e.preventDefault();
+            const date = document.getElementById('book-date').value;
+            const doctor = document.getElementById('book-doctor').value;
+
+            if (!date || getBlockedInfo(date) || new Date(date + 'T00:00:00').getDay() === 0) {
+                showModal('Invalid Date', 'Please select an open clinic date (non-Sunday and not a blocked holiday).');
+                return;
+            }
+            if (!selectedBookSlot) {
+                showModal('Select Time Slot', 'Please choose an available 15-minute time slot before confirming.');
+                return;
+            }
+
+            await loadFromGoogleSheet();
+            if (isSlotBooked(date, selectedBookSlot, doctor)) {
+                showModal('Slot Taken', 'That 15-minute slot was just booked by another patient. Please choose another slot.');
+                renderBookingSlots();
+                return;
+            }
+
+            const newAppt = {
+                ref: generateRefId(),
+                date,
+                slot: selectedBookSlot,
+                doctor,
+                name: document.getElementById('book-name').value.trim(),
+                phone: document.getElementById('book-phone').value.trim(),
+                gravida: parseInt(document.getElementById('book-g').value, 10),
+                para: parseInt(document.getElementById('book-p').value, 10),
+                abortion: parseInt(document.getElementById('book-a').value, 10),
+                lmp: document.getElementById('book-lmp').value,
+                notes: document.getElementById('book-notes').value.trim(),
+                status: 'Confirmed',
+                createdAt: new Date().toISOString()
+            };
+
+            appointments.push(newAppt);
+            await saveAll();
+
+            const preg = computePregnancyInfo(newAppt.lmp);
+            const dateFormatted = new Date(newAppt.date + 'T00:00:00').toLocaleDateString('en-MY', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+            document.getElementById('conf-ref').textContent = newAppt.ref;
+            document.getElementById('conf-details').innerHTML = `
+                <div><span class="text-slate-500 block text-xs">Patient Name</span><strong>${newAppt.name}</strong></div>
+                <div><span class="text-slate-500 block text-xs">Handphone</span><strong>${newAppt.phone}</strong></div>
+                <div><span class="text-slate-500 block text-xs">Date & Slot</span><strong>${dateFormatted} • ${formatTime12h(newAppt.slot)}</strong></div>
+                <div><span class="text-slate-500 block text-xs">Doctor</span><strong>${newAppt.doctor}</strong></div>
+                <div><span class="text-slate-500 block text-xs">Obstetric Score</span><strong>G${newAppt.gravida} P${newAppt.para} A${newAppt.abortion}</strong></div>
+                <div><span class="text-slate-500 block text-xs">Gestation / EDD</span><strong>${preg.gestation} (EDD: ${preg.edd})</strong></div>
+            `;
+            document.getElementById('conf-wa-link').href = buildWhatsAppUrl(newAppt);
+
+            document.getElementById('booking-form-card').classList.add('hidden');
+            document.getElementById('booking-confirmation').classList.remove('hidden');
+            showToast('Appointment booked & synced!');
+        }
+
+        function copyReferenceId() {
+            const ref = document.getElementById('conf-ref').textContent;
+            const temp = document.createElement('input');
+            temp.value = ref;
+            document.body.appendChild(temp);
+            temp.select();
+            document.execCommand('copy');
+            temp.remove();
+            showToast(`Reference ID ${ref} copied!`);
+        }
+
+        function resetBookingForm() {
+            document.getElementById('patient-booking-form').reset();
+            selectedBookSlot = null;
+            document.getElementById('book-selected-slot-label').textContent = 'None';
+            document.getElementById('book-edd-display').textContent = '—';
+            document.getElementById('book-gest-display').textContent = '—';
+            document.getElementById('booking-confirmation').classList.add('hidden');
+            document.getElementById('booking-form-card').classList.remove('hidden');
+            renderBookingSlots();
+        }
+
+        /* =========================================================
+           5. RESCHEDULE / SELF-SERVICE PORTAL
+        ========================================================= */
+        async function lookupBooking(e) {
+            e.preventDefault();
+            await loadFromGoogleSheet();
+            const ref = document.getElementById('lookup-ref').value.trim().toUpperCase();
+            const phone = normalizePhoneMY(document.getElementById('lookup-phone').value.trim());
+
+            const appt = appointments.find(a => a.ref === ref && normalizePhoneMY(a.phone) === phone);
+            if (!appt) {
+                document.getElementById('reschedule-result').classList.add('hidden');
+                showModal('Booking Not Found', 'No appointment matched that Reference ID and Handphone Number. Please check and try again.');
+                return;
+            }
+
+            activeRescheduleRef = appt.ref;
+            selectedResSlot = appt.slot;
+            document.getElementById('res-ref').textContent = appt.ref;
+
+            const badge = document.getElementById('res-status-badge');
+            badge.textContent = appt.status;
+            badge.className = `px-3 py-1 rounded-full text-xs font-bold ${
+                appt.status === 'Cancelled' ? 'bg-red-100 text-red-700' :
+                appt.status === 'Reminded' ? 'bg-emerald-100 text-emerald-700' : 'bg-pinksoft text-pinkdark'
+            }`;
+
+            const preg = computePregnancyInfo(appt.lmp);
+            document.getElementById('res-info').innerHTML = `
+                <div><span class="text-slate-500 text-xs block">Patient</span><strong>${appt.name}</strong></div>
+                <div><span class="text-slate-500 text-xs block">Current Date & Time</span><strong>${appt.date} at ${formatTime12h(appt.slot)}</strong></div>
+                <div><span class="text-slate-500 text-xs block">Doctor</span><strong>${appt.doctor}</strong></div>
+                <div><span class="text-slate-500 text-xs block">Pregnancy</span><strong>G${appt.gravida}P${appt.para}A${appt.abortion} • ${preg.gestation}</strong></div>
+            `;
+
+            document.getElementById('res-new-date').value = appt.date;
+            document.getElementById('res-new-doctor').value = appt.doctor;
+            handleDateChange('res');
+            document.getElementById('reschedule-result').classList.remove('hidden');
+        }
+
+        function renderRescheduleSlots() {
+            const dateStr = document.getElementById('res-new-date').value;
+            const doctor = document.getElementById('res-new-doctor').value;
+            renderSlotButtons('res-slots-container', dateStr, doctor, selectedResSlot, 'selectResSlot', activeRescheduleRef);
+        }
+
+        function selectResSlot(slot) {
+            selectedResSlot = slot;
+            renderRescheduleSlots();
+        }
+
+        async function saveReschedule() {
+            if (!activeRescheduleRef) return;
+            const newDate = document.getElementById('res-new-date').value;
+            const newDoctor = document.getElementById('res-new-doctor').value;
+
+            if (!newDate || getBlockedInfo(newDate) || new Date(newDate + 'T00:00:00').getDay() === 0) {
+                showModal('Invalid Date', 'Please choose an open clinic date.');
+                return;
+            }
+            if (!selectedResSlot) {
+                showModal('Select Slot', 'Please pick a 15-minute slot.');
+                return;
+            }
+
+            await loadFromGoogleSheet();
+            const idx = appointments.findIndex(a => a.ref === activeRescheduleRef);
+            if (idx > -1) {
+                appointments[idx].date = newDate;
+                appointments[idx].slot = selectedResSlot;
+                appointments[idx].doctor = newDoctor;
+                appointments[idx].status = 'Confirmed';
+                await saveAll();
+                showToast('Appointment rescheduled successfully!');
+                document.getElementById('reschedule-result').classList.add('hidden');
+                document.getElementById('lookup-ref').value = '';
+                document.getElementById('lookup-phone').value = '';
+            }
+        }
+
+        function cancelCurrentReschedule() {
+            if (!activeRescheduleRef) return;
+            showModal('Cancel Appointment?', `Are you sure you want to cancel booking ${activeRescheduleRef}?`, async () => {
+                await loadFromGoogleSheet();
+                const idx = appointments.findIndex(a => a.ref === activeRescheduleRef);
+                if (idx > -1) {
+                    appointments[idx].status = 'Cancelled';
+                    await saveAll();
+                    showToast('Appointment cancelled.', 'info');
+                    document.getElementById('reschedule-result').classList.add('hidden');
+                }
+            }, true);
+        }
+
+        /* =========================================================
+           6. QR CODE GENERATOR
+        ========================================================= */
+        let qrInstance = null;
+        function renderQRCode() {
+            const container = document.getElementById('qrcode-canvas');
+            container.innerHTML = '';
+            const url = window.location.href;
+            qrInstance = new QRCode(container, {
+                text: url,
+                width: 210,
+                height: 210,
+                colorDark: '#1E293B',
+                colorLight: '#FFFFFF',
+                correctLevel: QRCode.CorrectLevel.H
+            });
+        }
+
+        function copyAppLink() {
+            const temp = document.createElement('input');
+            temp.value = window.location.href;
+            document.body.appendChild(temp);
+            temp.select();
+            document.execCommand('copy');
+            temp.remove();
+            showToast('Booking link copied to clipboard!');
+        }
+
+        /* =========================================================
+           7. STAFF PORTAL (PASSWORD, MONTHLY VIEW, WHATSAPP, SETTINGS)
+        ========================================================= */
+        async function staffLogin(e) {
+            e.preventDefault();
+            await loadFromGoogleSheet();
+            const pw = document.getElementById('staff-password-input').value;
+            if (pw === staffPassword) {
+                staffAuthed = true;
+                document.getElementById('staff-login-card').classList.add('hidden');
+                document.getElementById('staff-dashboard').classList.remove('hidden');
+                document.getElementById('staff-password-input').value = '';
+                renderStaffDashboard();
+                showToast('Welcome to the Staff Portal!');
+            } else {
+                showToast('Incorrect password. Please try again.', 'error');
+            }
+        }
+
+        function staffLogout() {
+            staffAuthed = false;
+            document.getElementById('staff-dashboard').classList.add('hidden');
+            document.getElementById('staff-login-card').classList.remove('hidden');
+        }
+
+        function switchStaffSubTab(sub) {
+            ['calendar', 'holidays', 'settings'].forEach(t => {
+                document.getElementById(`spanel-${t}`).classList.toggle('hidden', t !== sub);
+                const btn = document.getElementById(`stab-${t}`);
+                btn.className = t === sub
+                    ? 'px-4 py-2 rounded-xl text-xs font-semibold bg-pinkaccent text-white shadow-sm'
+                    : 'px-4 py-2 rounded-xl text-xs font-semibold bg-pinkbg text-slate-700 hover:bg-pinksoft border border-pinkborder';
+            });
+            if (sub === 'holidays') renderBlockedDatesList();
+            if (sub === 'settings') renderDoctorsList();
+        }
+
+        function changeStaffMonth(delta) {
+            staffCalMonth += delta;
+            if (staffCalMonth < 0) { staffCalMonth = 11; staffCalYear--; }
+            if (staffCalMonth > 11) { staffCalMonth = 0; staffCalYear++; }
+            staffSelectedDay = null;
+            renderStaffDashboard();
+        }
+
+        function resetStaffMonth() {
+            const now = new Date();
+            staffCalYear = now.getFullYear();
+            staffCalMonth = now.getMonth();
+            staffSelectedDay = null;
+            renderStaffDashboard();
+        }
+
+        function setStaffFilter(filter) {
+            staffStatusFilter = filter;
+            document.querySelectorAll('.filter-btn').forEach(btn => {
+                const active = btn.dataset.filter === filter;
+                btn.className = active
+                    ? 'filter-btn px-3 py-1.5 rounded-xl text-xs font-semibold bg-pinkaccent text-white'
+                    : 'filter-btn px-3 py-1.5 rounded-xl text-xs font-semibold bg-pinkbg text-slate-600 border border-pinkborder';
+            });
+            renderStaffTable();
+        }
+
+        function selectStaffDay(dateStr) {
+            staffSelectedDay = dateStr;
+            renderStaffCalendar();
+            renderStaffTable();
+        }
+
+        function clearStaffDayFilter() {
+            staffSelectedDay = null;
+            renderStaffCalendar();
+            renderStaffTable();
+        }
+
+        function renderStaffDashboard() {
+            renderStaffStats();
+            renderStaffCalendar();
+            renderStaffTable();
+        }
+
+        function renderStaffStats() {
+            const monthPrefix = `${staffCalYear}-${String(staffCalMonth + 1).padStart(2, '0')}`;
+            const monthAppts = appointments.filter(a => a.date.startsWith(monthPrefix));
+            const confirmed = monthAppts.filter(a => a.status === 'Confirmed').length;
+            const reminded = monthAppts.filter(a => a.status === 'Reminded').length;
+            const cancelled = monthAppts.filter(a => a.status === 'Cancelled').length;
+
+            document.getElementById('staff-stats-cards').innerHTML = `
+                <div class="bg-white rounded-2xl p-4 border border-pinkborder shadow-sm">
+                    <p class="text-xs text-slate-500 font-semibold">This Month Total</p>
+                    <p class="text-2xl font-bold text-slate-800 mt-1">${monthAppts.length}</p>
+                </div>
+                <div class="bg-white rounded-2xl p-4 border border-pinkborder shadow-sm">
+                    <p class="text-xs text-slate-500 font-semibold">Confirmed</p>
+                    <p class="text-2xl font-bold text-pinkdark mt-1">${confirmed}</p>
+                </div>
+                <div class="bg-white rounded-2xl p-4 border border-pinkborder shadow-sm">
+                    <p class="text-xs text-slate-500 font-semibold">WhatsApp Reminded</p>
+                    <p class="text-2xl font-bold text-emerald-600 mt-1">${reminded}</p>
+                </div>
+                <div class="bg-white rounded-2xl p-4 border border-pinkborder shadow-sm">
+                    <p class="text-xs text-slate-500 font-semibold">Cancelled</p>
+                    <p class="text-2xl font-bold text-slate-400 mt-1">${cancelled}</p>
+                </div>
+            `;
+        }
+
+        function renderStaffCalendar() {
+            const monthName = new Date(staffCalYear, staffCalMonth, 1).toLocaleDateString('en-MY', { month: 'long', year: 'numeric' });
+            document.getElementById('cal-month-title').textContent = monthName;
+
+            const firstDay = new Date(staffCalYear, staffCalMonth, 1).getDay();
+            const daysInMonth = new Date(staffCalYear, staffCalMonth + 1, 0).getDate();
+            const todayStr = getTodayStr();
+            const grid = document.getElementById('staff-calendar-grid');
+            let html = '';
+
+            for (let i = 0; i < firstDay; i++) {
+                html += `<div class="h-14 sm:h-16 rounded-xl bg-slate-50/60"></div>`;
+            }
+
+            for (let day = 1; day <= daysInMonth; day++) {
+                const dateStr = `${staffCalYear}-${String(staffCalMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+                const count = appointments.filter(a => a.date === dateStr && a.status !== 'Cancelled').length;
+                const blocked = getBlockedInfo(dateStr);
+                const isSelected = staffSelectedDay === dateStr;
+                const isToday = dateStr === todayStr;
+
+                let cls = 'h-14 sm:h-16 rounded-xl p-1.5 flex flex-col justify-between items-center border transition text-xs ';
+                if (isSelected) cls += 'bg-pinkaccent text-white border-pinkaccent shadow-md';
+                else if (blocked) cls += 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100';
+                else if (isToday) cls += 'bg-pinksoft text-pinkdark border-pinkaccent font-bold';
+                else cls += 'bg-white text-slate-700 border-pinkborder/50 hover:bg-pinkbg';
+
+                html += `
+                    <button onclick="selectStaffDay('${dateStr}')" class="${cls}">
+                        <span class="font-semibold">${day}</span>
+                        ${blocked
+                            ? `<span class="text-[9px] truncate max-w-full px-1 rounded bg-red-200/70 text-red-800">Off</span>`
+                            : count > 0
+                                ? `<span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold ${isSelected ? 'bg-white text-pinkaccent' : 'bg-pinksoft text-pinkdark'}">${count} appt</span>`
+                                : `<span class="text-[9px] opacity-30">—</span>`
+                        }
+                    </button>`;
+            }
+            grid.innerHTML = html;
+        }
+
+        function renderStaffTable() {
+            const monthPrefix = `${staffCalYear}-${String(staffCalMonth + 1).padStart(2, '0')}`;
+            let list = staffSelectedDay
+                ? appointments.filter(a => a.date === staffSelectedDay)
+                : appointments.filter(a => a.date.startsWith(monthPrefix));
+
+            if (staffStatusFilter !== 'all') {
+                list = list.filter(a => a.status === staffStatusFilter);
+            }
+
+            list.sort((a, b) => (a.date + a.slot).localeCompare(b.date + b.slot));
+
+            document.getElementById('staff-list-heading').textContent = staffSelectedDay
+                ? `Appointments on ${new Date(staffSelectedDay + 'T00:00:00').toLocaleDateString('en-MY', { day: '2-digit', month: 'short', year: 'numeric' })}`
+                : `All Appointments in ${new Date(staffCalYear, staffCalMonth, 1).toLocaleDateString('en-MY', { month: 'long', year: 'numeric' })}`;
+            document.getElementById('btn-show-full-month').classList.toggle('hidden', !staffSelectedDay);
+
+            const tbody = document.getElementById('staff-appt-tbody');
+            const empty = document.getElementById('staff-empty-msg');
+
+            if (!list.length) {
+                tbody.innerHTML = '';
+                empty.classList.remove('hidden');
+                return;
+            }
+            empty.classList.add('hidden');
+
+            tbody.innerHTML = list.map(a => {
+                const preg = computePregnancyInfo(a.lmp);
+                const statusBadge = a.status === 'Reminded'
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : a.status === 'Cancelled'
+                        ? 'bg-slate-100 text-slate-500'
+                        : 'bg-pinksoft text-pinkdark';
+                return `
+                    <tr class="hover:bg-pinkbg/40 transition">
+                        <td class="p-3 align-top">
+                            <div class="font-bold text-pinkdark text-xs">${a.ref}</div>
+                            <div class="text-xs font-semibold text-slate-800">${a.date}</div>
+                            <div class="text-xs text-slate-500">${formatTime12h(a.slot)}</div>
+                        </td>
+                        <td class="p-3 align-top">
+                            <div class="font-semibold text-slate-800">${a.name}</div>
+                            <div class="text-xs text-slate-500">${a.phone}</div>
+                            ${a.notes ? `<div class="text-[11px] text-slate-400 italic mt-0.5">${a.notes}</div>` : ''}
+                        </td>
+                        <td class="p-3 align-top text-xs">
+                            <div class="font-semibold text-slate-700">G${a.gravida} P${a.para} A${a.abortion}</div>
+                            <div class="text-pinkdark font-medium">${preg.gestation}</div>
+                            <div class="text-slate-400">EDD: ${preg.edd}</div>
+                        </td>
+                        <td class="p-3 align-top text-xs font-medium text-slate-700">${a.doctor}</td>
+                        <td class="p-3 align-top">
+                            <span class="px-2.5 py-1 rounded-full text-[11px] font-bold ${statusBadge}">${a.status}</span>
+                        </td>
+                        <td class="p-3 align-top text-right">
+                            <div class="flex items-center justify-end gap-1.5">
+                                <a href="${buildWhatsAppUrl(a)}" target="_blank" onclick="markReminded('${a.ref}')" title="Send WhatsApp Reminder" class="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1 shadow-sm">
+                                    <i class="fa-brands fa-whatsapp"></i> Remind
+                                </a>
+                                <button onclick="toggleApptStatus('${a.ref}')" title="Toggle Reminded Status" class="px-2.5 py-1.5 rounded-xl bg-pinkbg hover:bg-pinksoft text-slate-700 border border-pinkborder text-xs">
+                                    <i class="fa-solid fa-check-double"></i>
+                                </button>
+                                <button onclick="deleteAppointment('${a.ref}')" title="Delete" class="px-2.5 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs">
+                                    <i class="fa-solid fa-trash"></i>
+                                </button>
+                            </div>
+                        </td>
+                    </tr>`;
+            }).join('');
+        }
+
+        async function markReminded(ref) {
+            const idx = appointments.findIndex(a => a.ref === ref);
+            if (idx > -1 && appointments[idx].status !== 'Cancelled') {
+                appointments[idx].status = 'Reminded';
+                await saveAll();
+                renderStaffDashboard();
+            }
+        }
+
+        async function toggleApptStatus(ref) {
+            const idx = appointments.findIndex(a => a.ref === ref);
+            if (idx > -1) {
+                appointments[idx].status = appointments[idx].status === 'Reminded' ? 'Confirmed' : 'Reminded';
+                await saveAll();
+                renderStaffDashboard();
+                showToast(`Status updated for ${ref}`);
+            }
+        }
+
+        function deleteAppointment(ref) {
+            showModal('Delete Appointment?', `Remove booking ${ref} permanently from the list?`, async () => {
+                appointments = appointments.filter(a => a.ref !== ref);
+                await saveAll();
+                renderStaffDashboard();
+                showToast('Appointment deleted.', 'info');
+            }, true);
+        }
+
+        /* ---- Blocked Dates Management ---- */
+        function renderBlockedDatesList() {
+            const sorted = [...blockedDates].sort((a, b) => a.date.localeCompare(b.date));
+            document.getElementById('blocked-count-badge').textContent = `${sorted.length} dates`;
+            document.getElementById('blocked-dates-list').innerHTML = sorted.map((b) => `
+                <div class="flex items-center justify-between p-3 rounded-2xl border border-pinkborder/70 bg-pinkbg/40">
+                    <div>
+                        <span class="font-bold text-slate-800 text-sm">${b.date}</span>
+                        <span class="mx-2 text-slate-300">•</span>
+                        <span class="text-xs font-medium text-slate-600">${b.reason}</span>
+                    </div>
+                    <button onclick="removeBlockedDate('${b.date}', '${b.reason.replace(/'/g, "\\'")}')" class="px-2.5 py-1 rounded-xl bg-white hover:bg-red-50 text-red-500 border border-pinkborder/60 text-xs font-semibold">
+                        Remove
+                    </button>
+                </div>
+            `).join('');
+        }
+
+        async function addBlockedDate(e) {
+            e.preventDefault();
+            const date = document.getElementById('block-date-input').value;
+            const reason = document.getElementById('block-reason-input').value.trim();
+            if (!date || !reason) return;
+            blockedDates.push({ date, reason, type: 'custom' });
+            await saveAll();
+            document.getElementById('block-date-input').value = '';
+            document.getElementById('block-reason-input').value = '';
+            renderBlockedDatesList();
+            renderStaffCalendar();
+            showToast(`Blocked ${date} (${reason})`);
+        }
+
+        async function removeBlockedDate(date, reason) {
+            blockedDates = blockedDates.filter(b => !(b.date === date && b.reason === reason));
+            await saveAll();
+            renderBlockedDatesList();
+            renderStaffCalendar();
+            showToast('Blocked date removed.', 'info');
+        }
+
+        /* ---- Doctors & Password Settings ---- */
+        function renderDoctorsList() {
+            document.getElementById('doctors-list').innerHTML = doctors.map((d, i) => `
+                <div class="flex items-center justify-between p-3 rounded-2xl bg-pinkbg/50 border border-pinkborder/60">
+                    <span class="font-semibold text-sm text-slate-800"><i class="fa-solid fa-user-doctor text-pinkaccent mr-2"></i>${d}</span>
+                    ${doctors.length > 1 ? `<button onclick="removeDoctor(${i})" class="text-xs text-red-500 hover:text-red-700 font-semibold px-2 py-1">Remove</button>` : '<span class="text-[11px] text-slate-400">Default</span>'}
+                </div>
+            `).join('');
+        }
+
+        async function addDoctor(e) {
+            e.preventDefault();
+            const name = document.getElementById('new-doctor-name').value.trim();
+            if (!name) return;
+            if (!doctors.includes(name)) {
+                doctors.push(name);
+                await saveAll();
+                populateDoctorSelects();
+                renderDoctorsList();
+                document.getElementById('new-doctor-name').value = '';
+                showToast(`${name} added!`);
+            }
+        }
+
+        async function removeDoctor(idx) {
+            if (doctors.length <= 1) return;
+            doctors.splice(idx, 1);
+            await saveAll();
+            populateDoctorSelects();
+            renderDoctorsList();
+            showToast('Doctor removed.', 'info');
+        }
+
+        async function changeStaffPassword(e) {
+            e.preventDefault();
+            const p1 = document.getElementById('new-staff-pw').value;
+            const p2 = document.getElementById('confirm-staff-pw').value;
+            if (p1 !== p2) {
+                showToast('Passwords do not match!', 'error');
+                return;
+            }
+            staffPassword = p1;
+            await saveAll();
+            document.getElementById('new-staff-pw').value = '';
+            document.getElementById('confirm-staff-pw').value = '';
+            showToast('Staff password updated successfully!');
+        }
+
+        /* =========================================================
+           8. BOOTSTRAP ON LOAD
+        ========================================================= */
+        window.onload = async function () {
+            document.getElementById('footer-year').textContent = new Date().getFullYear();
+            injectLogos();
+
+            await loadFromGoogleSheet();
+            populateDoctorSelects();
+
+            let defaultDate = addDaysStr(getTodayStr(), 1);
+            if (new Date(defaultDate + 'T00:00:00').getDay() === 0) {
+                defaultDate = addDaysStr(defaultDate, 1);
+            }
+            document.getElementById('book-date').min = getTodayStr();
+            document.getElementById('book-date').value = defaultDate;
+            handleDateChange('book');
+        };
+    </script>
+               
                           
                 selectedResSlot = null;
                 renderRescheduleSlots();
